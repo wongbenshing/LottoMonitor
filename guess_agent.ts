@@ -1,9 +1,15 @@
-// 竞猜后端定时智能体
+// 竞猜定时智能体（**只做定时，不再监听端口**）
 // 每日 10:00:下期竞猜序列为空 → AI 选号(默认 2 组)写入 guess_records.json
 // 每 5 分钟:history.csv 有新开奖 → 验证 pending 序列并回填奖金
-// 运行: npx tsx guess_agent.ts (cwd = 项目根,与 lotto_update.py 同款 nohup 部署)
+//
+// 2026-11-30 拆分（用户要求减少常驻服务）：
+//   - 定时部分 → crontab 单次执行（带 --once，跑完即退，不占常驻内存）
+//   - 写入 API → 独立成 guess_api.ts（不 import LLM，常驻仅 ~20MB）
+//   crontab 用法：
+//     0 10 * * *  cd /Projects/lottomonitor && flock -n /tmp/guess.lock node --import tsx guess_agent.ts --once --pick
+//     */5 * * * * cd /Projects/lottomonitor && flock -n /tmp/guess.lock node --import tsx guess_agent.ts --once --verify
 import { readFileSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:http';
+
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { GuessRecord, GuessParams, LottoDraw } from './types';
 import { nextOpenDate, nextPeriodId, verifyRecord, computeBestParams, addPick, removePick, currentOpenDate, isDrawDay, resolveDailyTarget, isMarketClosed, buildGate, buildCost, computePickFeatures, isParamsCompliant } from './services/guessCore';
@@ -145,111 +151,50 @@ function verifyPending(history: LottoDraw[]): void {
   if (changed) saveRecords(updated);
 }
 
-// 主循环:每 30s 检查一次(10:00 窗口触发选号;每 5 分钟验证开奖)
-setInterval(() => {
+// ============ 运行模式 ============
+// --once --pick    : 只跑一次选号后退出（crontab 10:00 用）
+// --once --verify  : 只跑一次开奖验证后退出（crontab 每 5 分钟用）
+// --once           : 两个都跑一次后退出
+// 无参数            : 旧行为，常驻 30s 轮询（保留以便回滚；线上已不用）
+const ARGV = process.argv.slice(2);
+const ONCE = ARGV.includes('--once');
+const ONLY_PICK = ARGV.includes('--pick');
+const ONLY_VERIFY = ARGV.includes('--verify');
+
+async function runOnce(): Promise<void> {
   const now = new Date();
-  if (now.getHours() === 10 && now.getMinutes() < 2) {
-    dailyPick(now).catch(e => console.error('[guess] 选号失败(下次轮询重试):', e));
+  const doPick = ONLY_PICK || (!ONLY_PICK && !ONLY_VERIFY);
+  const doVerify = ONLY_VERIFY || (!ONLY_PICK && !ONLY_VERIFY);
+  if (doPick) {
+    console.log(`[guess] 选号开始 ${now.toISOString()}`);
+    await dailyPick(now).catch(e => console.error('[guess] 选号失败(等下次重试):', e));
+    console.log('[guess] 选号结束');
   }
-  if (now.getMinutes() % 5 === 0) {
-    try { verifyPending(loadHistory()); } catch (e) { console.error('[guess] 验证失败:', e); }
+  if (doVerify) {
+    try {
+      verifyPending(loadHistory());
+      console.log('[guess] 开奖验证结束');
+    } catch (e) {
+      console.error('[guess] 验证失败:', e);
+    }
   }
-}, 30_000);
+}
 
-// ============ HTTP API(前端【加入竞猜】/【移出竞猜】写入通道)============
-const API_PORT = 3012;
-const EMPTY_PARAMS: GuessParams = {
-  sumMin: 0, sumMax: 0, rangeMin: 0, rangeMax: 0,
-  consecutive: [], frontRepeat: [], backRepeat: [], odd: [],
-};
-
-function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
-  return new Promise((resolve, reject) => {
-    let body = '';
-    req.on('data', c => { body += c; if (body.length > 1e6) reject(new Error('body too large')); });
-    req.on('end', () => {
-      try { resolve(body ? JSON.parse(body) as Record<string, unknown> : {}); }
-      catch (e) { reject(e); }
-    });
+if (ONCE) {
+  runOnce().then(() => process.exit(0)).catch(e => {
+    console.error('[guess] --once 执行异常:', e);
+    process.exit(1);
   });
-}
-
-function send(res: ServerResponse, code: number, data: unknown): void {
-  const payload = JSON.stringify(data);
-  res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' });
-  res.end(payload);
-}
-
-/** 创建时回填 periodId(从 history 最新期号推算),返回最新记录数组 */
-function fillPeriodId(records: GuessRecord[]): GuessRecord[] {
-  const missing = records.find(r => r.periodId === '' && r.status === 'pending');
-  if (!missing) return records;
-  const hist = loadHistory();
-  if (hist.length === 0) return records;
-  return records.map(r => r.targetDate === missing.targetDate
-    ? { ...r, periodId: nextPeriodId(hist[0].id) } : r);
-}
-
-const server = createServer(async (req, res) => {
-  try {
-    const url = new URL(req.url ?? '/', 'http://localhost');
-    if (req.method === 'POST' && url.pathname === '/api/guess/add') {
-      const body = await readJson(req);
-      const targetDate = typeof body.targetDate === 'string' && body.targetDate
-        ? body.targetDate : currentOpenDate();   // v1.1.1: 开奖日当天未开奖 → 今天
-      const numbers = Array.isArray(body.numbers) ? (body.numbers as unknown[]).map(Number) : null;
-      if (!numbers || numbers.length !== 7) {
-        return send(res, 400, { ok: false, error: 'numbers 必须为 7 个数字' });
-      }
-      try {
-        const params = (body.params && typeof body.params === 'object')
-          ? body.params as GuessParams : EMPTY_PARAMS;
-        const { records: next, pickIndex, alreadyExists } =
-          addPick(loadRecords(), targetDate, numbers, params);
-        const filled = fillPeriodId(next);
-        // v1.3: 手动加入的组同样补特征/成本/闸门,保证归因口径一致
-        const hist = loadHistory();
-        const enriched = hist.length === 0 ? filled : filled.map(r => r.targetDate === targetDate ? {
-          ...r,
-          gate: r.gate ?? buildGate(hist, { windowPicks: 2, offWindowPicks: 1 }),
-          cost: buildCost(r.picks.length),
-          pickFeatures: r.picks.map(p => computePickFeatures(p, hist[0])),
-          paramsCompliance: r.picks.map(p => isParamsCompliant(p, r.params)),
-        } : r);
-        saveRecords(enriched);
-        const rec = enriched.find(r => r.targetDate === targetDate);
-        return send(res, 200, {
-          ok: true, targetDate, pickIndex,
-          picks: rec?.picks.length ?? 0, alreadyExists,
-        });
-      } catch (e) {
-        return send(res, 409, { ok: false, error: (e as Error).message });
-      }
+} else {
+  setInterval(() => {
+    const now = new Date();
+    if (now.getHours() === 10 && now.getMinutes() < 2) {
+      dailyPick(now).catch(e => console.error('[guess] 选号失败(下次轮询重试):', e));
     }
-    if (req.method === 'POST' && url.pathname === '/api/guess/remove') {
-      const body = await readJson(req);
-      const targetDate = String(body.targetDate ?? '');
-      const pickIndex = Number(body.pickIndex);
-      if (!targetDate || Number.isNaN(pickIndex)) {
-        return send(res, 400, { ok: false, error: 'targetDate/pickIndex 必填' });
-      }
-      try {
-        const { records: next, removed } = removePick(loadRecords(), targetDate, pickIndex);
-        saveRecords(next);
-        const rec = next.find(r => r.targetDate === targetDate);
-        return send(res, 200, { ok: true, removed, picks: rec?.picks.length ?? 0 });
-      } catch (e) {
-        return send(res, 409, { ok: false, error: (e as Error).message });
-      }
+    if (now.getMinutes() % 5 === 0) {
+      try { verifyPending(loadHistory()); } catch (e) { console.error('[guess] 验证失败:', e); }
     }
-    return send(res, 404, { ok: false, error: 'not found' });
-  } catch (e) {
-    return send(res, 400, { ok: false, error: (e as Error).message });
-  }
-});
-
-server.listen(API_PORT, () => {
-  console.log(`[guess] API 服务已启动 :${API_PORT} (/api/guess/add, /api/guess/remove)`);
-});
-
-console.log(`[guess] 竞猜智能体已启动 ${new Date().toISOString()}:每日10:00自动选号,每5分钟验证开奖, 数据文件=${RECORDS_FILE}`);
+  }, 30_000);
+  console.log(`[guess] 轮询模式已启动 ${new Date().toISOString()}：每日10:00选号、每5分钟验证开奖，数据文件=${RECORDS_FILE}`);
+  console.log('[guess] 提示：写入 API 已拆到 guess_api.ts（:3012），本进程不监听端口');
+}
